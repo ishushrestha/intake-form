@@ -4,10 +4,18 @@ import { useNavigate } from "react-router";
 import type { AdminEntryRequestsViewProps } from "@/components/admin/AdminEntryRequestsView";
 import { AdminApiError, fetchEntryRequests, logout, reviewEntryRequest } from "@/lib/adminApi";
 
+interface CredentialDraft {
+  readonly username: string;
+  readonly password: string;
+}
+
+const emptyDraft: CredentialDraft = { username: "", password: "" };
+
 export function useAdminEntryRequests(): AdminEntryRequestsViewProps {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [savingId, setSavingId] = useState<string | undefined>(undefined);
+  const [drafts, setDrafts] = useState<Record<string, CredentialDraft>>({});
 
   const list = useQuery({
     queryKey: ["entry-requests"],
@@ -22,12 +30,34 @@ export function useAdminEntryRequests(): AdminEntryRequestsViewProps {
   }, [list.error, navigate]);
 
   const review = useMutation({
-    mutationFn: ({ id, action }: { readonly id: string; readonly action: "verify" | "reject" }) =>
-      reviewEntryRequest(id, action),
+    mutationFn: ({
+      id,
+      action,
+      username,
+      password,
+    }: {
+      readonly id: string;
+      readonly action: "verify" | "reject";
+      readonly username?: string;
+      readonly password?: string;
+    }) =>
+      reviewEntryRequest(
+        id,
+        action,
+        action === "verify" ? { username: username ?? "", password: password ?? "" } : undefined,
+      ),
     onMutate: (variables) => {
       setSavingId(variables.id);
     },
-    onSuccess: async () => {
+    onSuccess: async (_result, variables) => {
+      setDrafts((current) => {
+        if (current[variables.id] === undefined) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[variables.id];
+        return next;
+      });
       await queryClient.invalidateQueries({ queryKey: ["entry-requests"] });
     },
     onSettled: () => {
@@ -49,6 +79,20 @@ export function useAdminEntryRequests(): AdminEntryRequestsViewProps {
     isSaving: review.isPending,
     error,
     savingId,
+    usernameFor: (id) => drafts[id]?.username ?? emptyDraft.username,
+    passwordFor: (id) => drafts[id]?.password ?? emptyDraft.password,
+    onUsernameChange: (id, username) => {
+      setDrafts((current) => ({
+        ...current,
+        [id]: { username, password: current[id]?.password ?? "" },
+      }));
+    },
+    onPasswordChange: (id, password) => {
+      setDrafts((current) => ({
+        ...current,
+        [id]: { username: current[id]?.username ?? "", password },
+      }));
+    },
     onGoHome: () => {
       void navigate("/");
     },
@@ -61,8 +105,9 @@ export function useAdminEntryRequests(): AdminEntryRequestsViewProps {
     onOpenSubmission: (id) => {
       void navigate(`/admin/submissions/${id}`);
     },
-    onVerify: (id) => {
-      review.mutate({ id, action: "verify" });
+    onApprove: (id) => {
+      const draft = drafts[id] ?? emptyDraft;
+      review.mutate({ id, action: "verify", username: draft.username, password: draft.password });
     },
     onReject: (id) => {
       review.mutate({ id, action: "reject" });

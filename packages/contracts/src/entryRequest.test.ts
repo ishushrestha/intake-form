@@ -1,16 +1,36 @@
 import { describe, expect, it } from "vitest";
-import { canRejectEntryRequest, canReviewEntryRequest, createEntryRequestSchema } from "./entryRequest.js";
+import {
+  approveEntryRequestSchema,
+  canRejectEntryRequest,
+  canReviewEntryRequest,
+  createEntryRequestSchema,
+  credentialsExpiredMessage,
+  isRecordIdNotFoundFailure,
+  recordIdNotFoundMessage,
+  recordsAdminLoginFailedMessage,
+} from "./entryRequest.js";
 
 describe("entry request review", () => {
-  it("allows Verify on pending or failed, and Reject only while pending and not queued", () => {
+  it("allows Approve on pending or retryable failed, and Reject on pending or Record ID not found", () => {
     expect(canReviewEntryRequest("pending", null)).toBe(true);
     expect(canReviewEntryRequest("pending", "2026-11-26T00:00:00.000Z")).toBe(false);
-    expect(canReviewEntryRequest("failed", null)).toBe(true);
+    expect(canReviewEntryRequest("failed", null, recordsAdminLoginFailedMessage)).toBe(true);
+    expect(canReviewEntryRequest("failed", null, credentialsExpiredMessage)).toBe(true);
+    expect(canReviewEntryRequest("failed", null, recordIdNotFoundMessage("A0099"))).toBe(false);
     expect(canReviewEntryRequest("verifying", null)).toBe(false);
     expect(canReviewEntryRequest("done", null)).toBe(false);
     expect(canReviewEntryRequest("rejected", null)).toBe(false);
     expect(canRejectEntryRequest("pending", null)).toBe(true);
-    expect(canRejectEntryRequest("failed", null)).toBe(false);
+    expect(canRejectEntryRequest("failed", null, recordsAdminLoginFailedMessage)).toBe(false);
+    expect(canRejectEntryRequest("failed", null, recordIdNotFoundMessage("A0099"))).toBe(true);
+    expect(isRecordIdNotFoundFailure(recordIdNotFoundMessage("A0099"))).toBe(true);
+    expect(isRecordIdNotFoundFailure(recordsAdminLoginFailedMessage)).toBe(false);
+  });
+
+  it("requires username and password for Approve without treating empty strings as set", () => {
+    expect(approveEntryRequestSchema.safeParse({ username: "admin", password: "secret" }).success).toBe(true);
+    expect(approveEntryRequestSchema.safeParse({ username: "  ", password: "secret" }).success).toBe(false);
+    expect(approveEntryRequestSchema.safeParse({ username: "admin", password: "" }).success).toBe(false);
   });
 
   it("accepts mapped fields for a pending request", () => {

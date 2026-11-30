@@ -9,7 +9,7 @@ import {
   type WorkerJob,
   type WorkerResultBody,
 } from "@intake/contracts";
-import { allowedHostsFrom, createAllowedFetch, withBasicAuthorization, type AllowedFetch } from "./allowlist.js";
+import { allowedHostsFrom, createAllowedFetch, type AllowedFetch } from "./allowlist.js";
 import { checkAgainstSubmission, parseModelOutput } from "./check.js";
 import { workerAllowedBaseUrls, type WorkerConfig } from "./config.js";
 import { createRecordsAdminPlaybook, type RecordsAdminPlaybook } from "./playbooks/records-admin.js";
@@ -287,6 +287,7 @@ async function handleVerify(
   const screenshotPath = join(screenshotDir, `${job.id}.png`);
   const imageDir = join(tmpdir(), "intake-worker-images");
   mkdirSync(imageDir, { recursive: true });
+  const login = { username: job.username, password: job.password };
   let imagePath: string | undefined;
   try {
     const image = await readImage(fetchImpl, deps.config, job.imageUrl);
@@ -295,8 +296,8 @@ async function handleVerify(
     const result = await playbook.submitEntry(
       {
         baseUrl: deps.config.recordsAdminUrl,
-        username: deps.config.recordsAdminUser,
-        password: deps.config.recordsAdminPassword,
+        username: login.username,
+        password: login.password,
       },
       {
         artistId: job.artistId,
@@ -312,6 +313,8 @@ async function handleVerify(
   } catch (error) {
     return { outcome: "failed", message: errorMessage(error) };
   } finally {
+    login.username = "";
+    login.password = "";
     if (imagePath !== undefined) {
       rmSync(imagePath, { force: true });
     }
@@ -322,49 +325,40 @@ export async function runOnce(deps: WorkerDependencies): Promise<CycleResult> {
   const config = deps.config;
   const log = deps.log ?? (() => undefined);
   const allowedBaseUrls = workerAllowedBaseUrls(config);
-  let fetchImpl = createAllowedFetch({
+  const fetchImpl = createAllowedFetch({
     allowedBaseUrls,
     fetchImpl: deps.fetchImpl ?? fetch,
   });
-  if (config.intakeBasicAuth !== undefined) {
-    fetchImpl = withBasicAuthorization(
-      fetchImpl,
-      new URL(config.intakeApiUrl).host,
-      config.intakeBasicAuth.user,
-      config.intakeBasicAuth.password,
-    );
-  }
   const screenshotDir = deps.screenshotDir ?? join(process.cwd(), "data/screenshots");
   const playbook =
     deps.playbook ??
     createRecordsAdminPlaybook({
       headed: config.headed,
       allowedHosts: allowedHostsFrom(allowedBaseUrls),
-      httpCredentials:
-        config.recordsAdminBasicAuth === undefined
-          ? undefined
-          : {
-              username: config.recordsAdminBasicAuth.user,
-              password: config.recordsAdminBasicAuth.password,
-            },
     });
 
   const verifyJob = await claimVerify(fetchImpl, config);
   if (verifyJob !== undefined) {
-    log(`[worker] verifying ${verifyJob.id} artist ${verifyJob.artistId}`);
-    const result = await handleVerify(fetchImpl, deps, verifyJob, playbook, screenshotDir);
-    await reportVerifyResult(fetchImpl, config, verifyJob.id, result.outcome, {
-      entryId: result.entryId,
-      recordsArtistId: result.recordsArtistId,
-      message: clip(result.message),
-      screenshotPath: join(screenshotDir, `${verifyJob.id}.png`),
-    });
-    if (result.outcome === "done") {
-      log(`[worker] ${verifyJob.id} wrote entry ${result.entryId ?? ""}`.trim());
-    } else {
-      log(`[worker] ${verifyJob.id} verify failed: ${result.message ?? "failed"}`);
+    const claimed = verifyJob as { username: string; password: string };
+    try {
+      log(`[worker] verifying ${verifyJob.id} artist ${verifyJob.artistId}`);
+      const result = await handleVerify(fetchImpl, deps, verifyJob, playbook, screenshotDir);
+      await reportVerifyResult(fetchImpl, config, verifyJob.id, result.outcome, {
+        entryId: result.entryId,
+        recordsArtistId: result.recordsArtistId,
+        message: clip(result.message),
+        screenshotPath: join(screenshotDir, `${verifyJob.id}.png`),
+      });
+      if (result.outcome === "done") {
+        log(`[worker] ${verifyJob.id} wrote entry ${result.entryId ?? ""}`.trim());
+      } else {
+        log(`[worker] ${verifyJob.id} verify failed: ${result.message ?? "failed"}`);
+      }
+      return { kind: "verified", id: verifyJob.id, ...result };
+    } finally {
+      claimed.username = "";
+      claimed.password = "";
     }
-    return { kind: "verified", id: verifyJob.id, ...result };
   }
 
   const job = await claimJob(fetchImpl, config);

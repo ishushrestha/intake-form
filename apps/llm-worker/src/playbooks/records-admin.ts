@@ -1,3 +1,4 @@
+import { recordIdNotFoundMessage, recordsAdminLoginFailedMessage } from "@intake/contracts";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { assertAllowedUrl, type AllowedHostSet } from "../allowlist.js";
 
@@ -22,10 +23,6 @@ export interface RecordsAdminPlaybook {
     proposed: ProposedRecordsEntry,
     screenshotPath: string,
   ) => Promise<{ readonly entryId: string; readonly artistId: string }>;
-}
-
-export function artistNotFoundMessage(artistId: string): string {
-  return `Artist ${artistId} not found in records-admin`;
 }
 
 /**
@@ -96,10 +93,10 @@ async function loginIfNeeded(page: Page, target: RecordsAdminTarget): Promise<vo
   try {
     await Promise.race([artists.waitFor({ timeout: 8000 }), alert.waitFor({ timeout: 8000 })]);
   } catch {
-    throw new Error("records-admin login failed");
+    throw new Error(recordsAdminLoginFailedMessage);
   }
   if ((await artists.count()) === 0) {
-    throw new Error("records-admin login failed");
+    throw new Error(recordsAdminLoginFailedMessage);
   }
 }
 
@@ -112,7 +109,7 @@ async function openOrCreateArtist(page: Page, proposed: ProposedRecordsEntry): P
       has: page.getByRole("cell", { name: requestedId, exact: true }),
     });
     if ((await row.count()) === 0) {
-      throw new Error(artistNotFoundMessage(requestedId));
+      throw new Error(recordIdNotFoundMessage(requestedId));
     }
     await row.getByRole("link").click();
     await page.getByText(`ID ${requestedId}`, { exact: false }).waitFor();
@@ -149,7 +146,6 @@ async function createEntry(page: Page, proposed: ProposedRecordsEntry): Promise<
 export function createRecordsAdminPlaybook(options: {
   readonly headed: boolean;
   readonly allowedHosts: AllowedHostSet;
-  readonly httpCredentials?: { readonly username: string; readonly password: string };
 }): RecordsAdminPlaybook {
   return {
     submitEntry: async (target, proposed, screenshotPath) => {
@@ -163,7 +159,6 @@ export function createRecordsAdminPlaybook(options: {
         });
         const context = await browser.newContext({
           viewport: { width: 1280, height: 900 },
-          httpCredentials: options.httpCredentials,
         });
         await applyHostAllowlist(context, options.allowedHosts);
         page = await context.newPage();

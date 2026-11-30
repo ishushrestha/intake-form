@@ -110,10 +110,16 @@ export async function fetchEntryRequests(): Promise<readonly EntryRequest[]> {
   return parsed.data.requests;
 }
 
-export async function reviewEntryRequest(id: string, action: "verify" | "reject"): Promise<EntryRequest> {
+export async function reviewEntryRequest(
+  id: string,
+  action: "verify" | "reject",
+  credentials?: { readonly username: string; readonly password: string },
+): Promise<EntryRequest> {
   const response = await fetch(`/api/admin/entry-requests/${id}/${action}`, {
     method: "POST",
     credentials: "include",
+    headers: action === "verify" ? { "content-type": "application/json" } : undefined,
+    body: action === "verify" ? JSON.stringify(credentials) : undefined,
   });
   if (!response.ok) {
     throw await readError(response, "Could not update the entry request.");

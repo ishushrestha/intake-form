@@ -42,13 +42,18 @@ export type {
 } from "./submission.js";
 
 export {
+  approveEntryRequestSchema,
   canRejectEntryRequest,
   canReviewEntryRequest,
   createEntryRequestSchema,
+  credentialsExpiredMessage,
   entryRequestListSchema,
   entryRequestSchema,
   entryRequestStatuses,
   entryRequestStatusSchema,
+  isRecordIdNotFoundFailure,
+  recordIdNotFoundMessage,
+  recordsAdminLoginFailedMessage,
   verifyJobSchema,
   verifyOutcomeSchema,
   verifyOutcomes,
@@ -56,6 +61,7 @@ export {
 } from "./entryRequest.js";
 
 export type {
+  ApproveEntryRequestBody,
   CreateEntryRequestBody,
   EntryRequest,
   EntryRequestList,
