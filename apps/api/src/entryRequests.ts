@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Row } from "@libsql/client";
 import {
+  canRejectEntryRequest,
+  canReviewEntryRequest,
   entryRequestSchema,
   type CreateEntryRequestBody,
   type EntryRequest,
@@ -256,6 +258,14 @@ export const EntryRequestsLive = Layer.effect(
       get: (id) => load(id),
       requestVerify: (id) =>
         Effect.gen(function* () {
+          const existing = yield* load(id);
+          if (existing === undefined) {
+            return undefined;
+          }
+          if (!canReviewEntryRequest(existing.status, existing.verifyRequestedAt, existing.failureReason)) {
+            const conflict: RequestUpdate = "conflict";
+            return conflict;
+          }
           const now = new Date().toISOString();
           const updated = yield* database.execute(
             `
@@ -277,12 +287,20 @@ export const EntryRequestsLive = Layer.effect(
         }),
       reject: (id) =>
         Effect.gen(function* () {
+          const existing = yield* load(id);
+          if (existing === undefined) {
+            return undefined;
+          }
+          if (!canRejectEntryRequest(existing.status, existing.verifyRequestedAt, existing.failureReason)) {
+            const conflict: RequestUpdate = "conflict";
+            return conflict;
+          }
           const now = new Date().toISOString();
           const updated = yield* database.execute(
             `
             UPDATE entry_requests
             SET status = 'rejected', updated_at = ?
-            WHERE id = ? AND status = 'pending'
+            WHERE id = ? AND status IN ('pending', 'failed')
             RETURNING id
             `,
             [now, id],

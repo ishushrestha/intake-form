@@ -2,10 +2,14 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import {
+  recordIdNotFoundMessage,
+  recordsAdminLoginFailedMessage,
+} from "@intake/contracts";
 import type { AllowedFetch } from "./allowlist.js";
-import { createAllowedFetch, encodeBasicAuth } from "./allowlist.js";
+import { createAllowedFetch } from "./allowlist.js";
 import { loadWorkerConfig, workerAllowedBaseUrls, type WorkerConfig } from "./config.js";
-import { artistIdFromPageUrl, artistNotFoundMessage, entryIdFromPageUrl } from "./playbooks/records-admin.js";
+import { artistIdFromPageUrl, entryIdFromPageUrl } from "./playbooks/records-admin.js";
 import { runOnce } from "./run.js";
 
 const jobId = "4f3b1c0a-6d2e-4a1b-8c3d-9e0f1a2b3c4d";
@@ -15,13 +19,14 @@ const config: WorkerConfig = {
   intakeApiUrl: "http://127.0.0.1:3001",
   intakeWorkerToken: "intake-token",
   recordsAdminUrl: "http://localhost:5174",
-  recordsAdminUser: "admin",
-  recordsAdminPassword: "change-me",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "qwen2.5:3b",
   pollSeconds: 5,
   headed: false,
 };
+
+const claimUsername = "records-admin-user";
+const claimPassword = "records-admin-secret";
 
 const matchingModel = {
   firstName: "Ada",
@@ -76,6 +81,8 @@ function fakeWorld(options: {
         address: "12 Analytical Engine\nLondon",
         notes: "Spacing checked.",
         imageUrl: options.imageUrl ?? `/api/worker/entry-requests/${requestId}/image`,
+        username: claimUsername,
+        password: claimPassword,
       });
     }
     if (parsed.pathname.endsWith("/jobs/claim")) {
@@ -122,8 +129,6 @@ const baseEnv: NodeJS.ProcessEnv = {
   INTAKE_API_URL: "http://127.0.0.1:3001",
   INTAKE_WORKER_TOKEN: "intake-token",
   RECORDS_ADMIN_URL: "http://localhost:5174",
-  RECORDS_ADMIN_USER: "admin",
-  RECORDS_ADMIN_PASSWORD: "change-me",
   OLLAMA_URL: "http://127.0.0.1:11434",
   OLLAMA_MODEL: "qwen2.5:3b",
   POLL_SECONDS: "5",
@@ -205,6 +210,12 @@ describe("local worker", () => {
       expect(cycle.entryId).toBe("entry-99");
     }
     expect(playbook.submitEntry).toHaveBeenCalledTimes(1);
+    const target = playbook.submitEntry.mock.calls[0]?.[0];
+    expect(target).toEqual({
+      baseUrl: "http://localhost:5174",
+      username: claimUsername,
+      password: claimPassword,
+    });
     const proposed = playbook.submitEntry.mock.calls[0]?.[1];
     expect(proposed).toMatchObject({
       artistId: "A0001",
@@ -276,6 +287,9 @@ describe("local worker", () => {
     expect(loadWorkerConfig(baseEnv).headed).toBe(false);
     expect(loadWorkerConfig({ ...baseEnv, HEADED: "true" }).headed).toBe(true);
     expect(() => loadWorkerConfig({ ...baseEnv, RECORDS_WORKER_TOKEN: "leftover" })).not.toThrow();
+    expect(() =>
+      loadWorkerConfig({ ...baseEnv, RECORDS_ADMIN_USER: "admin", RECORDS_ADMIN_PASSWORD: "change-me" }),
+    ).not.toThrow();
   });
 
   it("allows Docker Compose service hostnames from env without extra keys", () => {
@@ -288,8 +302,6 @@ describe("local worker", () => {
     expect(loaded.intakeApiUrl).toBe("http://intake:3001");
     expect(loaded.recordsAdminUrl).toBe("http://records-admin:3002");
     expect(loaded.ollamaUrl).toBe("http://ollama:11434");
-    expect(loaded.intakeBasicAuth).toBeUndefined();
-    expect(loaded.recordsAdminBasicAuth).toBeUndefined();
     expect(workerAllowedBaseUrls(loaded)).toEqual([
       "http://intake:3001",
       "http://records-admin:3002",
@@ -303,15 +315,9 @@ describe("local worker", () => {
       ...baseEnv,
       INTAKE_API_URL: "https://intake.example.duckdns.org",
       RECORDS_ADMIN_URL: "https://records.example.duckdns.org",
-      INTAKE_BASIC_AUTH_USER: "tester",
-      INTAKE_BASIC_AUTH_PASS: "shared-pass",
-      RECORDS_ADMIN_BASIC_AUTH_USER: "tester",
-      RECORDS_ADMIN_BASIC_AUTH_PASS: "shared-pass",
     });
     expect(loaded.intakeApiUrl).toBe("https://intake.example.duckdns.org");
     expect(loaded.recordsAdminUrl).toBe("https://records.example.duckdns.org");
-    expect(loaded.intakeBasicAuth).toEqual({ user: "tester", password: "shared-pass" });
-    expect(loaded.recordsAdminBasicAuth).toEqual({ user: "tester", password: "shared-pass" });
     expect(workerAllowedBaseUrls(loaded)).toEqual([
       "https://intake.example.duckdns.org",
       "https://records.example.duckdns.org",
@@ -324,24 +330,62 @@ describe("local worker", () => {
     });
     await expect(allowed("http://127.0.0.1:3001/api/health")).rejects.toThrow(/Blocked request/);
     await expect(allowed("https://intake.example.duckdns.org/api/health")).resolves.toBeTruthy();
-    expect(() => loadWorkerConfig({ ...baseEnv, INTAKE_BASIC_AUTH_USER: "tester" })).toThrow(
-      /INTAKE_BASIC_AUTH_USER and INTAKE_BASIC_AUTH_PASS/,
-    );
   });
 
-  it("sends Caddy basic auth as Authorization and keeps the worker Bearer token", async () => {
-    const world = fakeWorld({});
+  it("reports a login failure with the exact admin-visible message and does not log the password", async () => {
+    const logs: string[] = [];
+    const screenshotDir = mkdtempSync(join(tmpdir(), "intake-worker-login-"));
+    const world = fakeWorld({ verifyJob: true });
     const cycle = await runOnce({
-      config: {
-        ...config,
-        intakeBasicAuth: { user: "tester", password: "shared-pass" },
-      },
+      config,
       fetchImpl: world.fetchImpl,
+      screenshotDir,
+      log: (message) => {
+        logs.push(message);
+      },
+      playbook: {
+        submitEntry: async () => {
+          throw new Error(recordsAdminLoginFailedMessage);
+        },
+      },
     });
-    expect(cycle.kind).toBe("reported");
-    const saved = world.calls.find((call) => call.url.endsWith("/api/worker/entry-requests"));
-    expect(saved?.authorization).toBe(encodeBasicAuth("tester", "shared-pass"));
-    expect(saved?.workerAuthorization).toBe("Bearer intake-token");
+    expect(cycle.kind).toBe("verified");
+    if (cycle.kind === "verified") {
+      expect(cycle.outcome).toBe("failed");
+      expect(cycle.message).toBe(recordsAdminLoginFailedMessage);
+    }
+    const resultCall = world.calls.find((call) => call.url.endsWith(`/${requestId}/result`));
+    expect(resultCall?.form?.get("message")).toBe(recordsAdminLoginFailedMessage);
+    expect(resultCall?.form?.get("message")).not.toContain(claimPassword);
+    expect(logs.join("\n")).not.toContain(claimPassword);
+  });
+
+  it("stops before typing when the Record ID is missing and reports the exact not-found message", async () => {
+    const screenshotDir = mkdtempSync(join(tmpdir(), "intake-worker-missing-id-"));
+    const world = fakeWorld({ verifyJob: true });
+    let typed = false;
+    const cycle = await runOnce({
+      config,
+      fetchImpl: world.fetchImpl,
+      screenshotDir,
+      playbook: {
+        submitEntry: async (_target, proposed) => {
+          if (proposed.artistId.trim().length > 0) {
+            throw new Error(recordIdNotFoundMessage(proposed.artistId));
+          }
+          typed = true;
+          return { entryId: "should-not-create", artistId: proposed.artistId };
+        },
+      },
+    });
+    expect(typed).toBe(false);
+    expect(cycle.kind).toBe("verified");
+    if (cycle.kind === "verified") {
+      expect(cycle.outcome).toBe("failed");
+      expect(cycle.message).toBe(recordIdNotFoundMessage("A0001"));
+    }
+    expect(world.calls.filter((call) => call.url.endsWith("/entry-requests/claim")).length).toBe(1);
+    expect(world.calls.some((call) => call.url.endsWith("/jobs/claim"))).toBe(false);
   });
 
   it("reads the entry id and artist id from the records-admin entry URL", () => {
@@ -349,6 +393,6 @@ describe("local worker", () => {
     expect(entryIdFromPageUrl(url)).toBe("81c06fd9-4c3a-4bd1-9958-ed4ebd3aad0b");
     expect(artistIdFromPageUrl(url)).toBe("A0001");
     expect(entryIdFromPageUrl("http://localhost:5174/artists/A0001/entries/new")).toBeUndefined();
-    expect(artistNotFoundMessage("A0099")).toBe("Artist A0099 not found in records-admin");
+    expect(recordIdNotFoundMessage("A0099")).toBe("Record ID A0099 not found in records-admin");
   });
 });

@@ -35,10 +35,11 @@ export const makeServer = (config: AppConfig) => {
   const routes = appRoutes(config);
   if (config.trustProxy === true) {
     return HttpRouter.serve(routes, {
+      disableLogger: true,
       middleware: HttpMiddleware.xForwardedHeaders({ trustedProxies: TRUSTED_PROXIES }),
     }).pipe(Layer.provide(listen(config)));
   }
-  return HttpRouter.serve(routes).pipe(Layer.provide(listen(config)));
+  return HttpRouter.serve(routes, { disableLogger: true }).pipe(Layer.provide(listen(config)));
 };
 
 export const makeHandler = (config: AppConfig) =>

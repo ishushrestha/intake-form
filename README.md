@@ -1,8 +1,8 @@
 # Intake
 
-Version 0.5.1
+Version 0.6.0
 
-Public intake form for record submissions, plus a password-protected admin desk in the same app and database. Someone fills in a name, address, image, and the record ID from a separate records system. This service stores the submission as `pending` in its own SQLite database and keeps the image on disk. An administrator can verify or reject it. A verified submission can be queued for the record manager. A worker checks the fields with Ollama and saves a pending LLM entry request. An administrator reviews those requests, then Verify uses Playwright to type them into the records-admin web UI. Reject never opens records-admin. Local development still runs that worker on the Windows PC. Production on Azure runs it in Docker next to the apps.
+Public intake form for record submissions, plus a password-protected admin desk in the same app and database. Someone fills in a name, address, image, and the record ID from a separate records system. This service stores the submission as `pending` in its own SQLite database and keeps the image on disk. An administrator can verify or reject it. A verified submission can be queued for the record manager. A worker checks the fields with Ollama and saves a pending LLM entry request. An administrator reviews those requests, then Approve asks for the records-admin username and password and uses Playwright to type the entry into the records-admin web UI. Reject never opens records-admin. Local development still runs that worker on the Windows PC. Production on Azure runs it in Docker next to the apps.
 
 The API is an [Effect](https://effect.website) HTTP service on Node, which is the house default for this stack. Uploaded files are parsed with Effect's multipart support, checked again on the server, and written under a configurable directory.
 
@@ -65,7 +65,7 @@ Copy `.env.example` to `.env` at the repo root. The API reads that file when it 
 | `SESSION_SECRET` | random at startup | HMAC key for the admin session cookie |
 | `WORKER_TOKEN` | unset | Bearer token for `/api/worker`. The same value is `INTAKE_WORKER_TOKEN` in the worker. The worker API stays closed until this is set |
 
-With the defaults, the database file is `apps/api/data/intake.db` and images are `apps/api/data/uploads`. Screenshots from Verify are `apps/api/data/screenshots`. Those directories are created on startup and are gitignored.
+With the defaults, the database file is `apps/api/data/intake.db` and images are `apps/api/data/uploads`. Screenshots from Approve are `apps/api/data/screenshots`. Those directories are created on startup and are gitignored.
 
 The admin password is hashed in memory with scrypt when the API starts and compared in constant time. It is not written to the database. A successful login sets an httpOnly session cookie that expires after eight hours (`SameSite=Lax`; `Secure` when `NODE_ENV=production`). Repeated failed attempts are rate limited. In production the API also trusts `X-Forwarded-*` headers from loopback and private Docker networks (Caddy in front of the app). Azure production secrets live in `deploy/.env` (copy `deploy/.env.example`); they are not required for local `pnpm dev`.
 
@@ -82,22 +82,22 @@ The admin password is hashed in memory with scrypt when the API starts and compa
 - `POST /api/submissions/:id/reject` — admin cookie only. `pending` → `rejected`.
 - `POST /api/submissions/:id/approve` — admin cookie only. `verified` → `approved`, and records `approvedAt`.
 - `POST /api/admin/submissions/:id/submit-to-records` — admin cookie only. `verified`, `id_not_found`, or `failed` → `queued`.
-- `GET /api/admin/entry-requests` — admin cookie only. Newest first. Each row has status `pending`, `verifying`, `done`, `failed`, or `rejected`.
-- `POST /api/admin/entry-requests/:id/verify` — admin cookie only. Marks a `pending` or `failed` request so the worker may type it. Status becomes `pending` until the worker claims it.
-- `POST /api/admin/entry-requests/:id/reject` — admin cookie only. `pending` → `rejected`. The worker never opens records-admin for it.
-- `GET /api/admin/entry-requests/:id/screenshot` — admin cookie only. PNG from the last Verify attempt.
+- `GET /api/admin/entry-requests` — admin cookie only. Newest first. Each row has status `pending`, `verifying`, `done`, `failed`, or `rejected`. Responses never include records-admin credentials.
+- `POST /api/admin/entry-requests/:id/verify` — admin cookie only. JSON `{ "username", "password" }` for the records-admin app login. Marks a `pending` or retryable `failed` request so the worker may type it. Status becomes `pending` until the worker claims it. Credentials are held only in API process memory for that one job.
+- `POST /api/admin/entry-requests/:id/reject` — admin cookie only. `pending` → `rejected`, or `failed` when the Record ID was not found. The worker never opens records-admin for it.
+- `GET /api/admin/entry-requests/:id/screenshot` — admin cookie only. PNG from the last Approve attempt.
 - `POST /api/worker/jobs/claim` — `Authorization: Bearer $WORKER_TOKEN` only. Claims one queued job, or a job left in `processing` for more than 10 minutes, and returns `{ id, firstName, lastName, address, recordId, imageUrl }`. `204` when nothing is waiting. `503` when `WORKER_TOKEN` is unset.
 - `GET /api/worker/jobs/:id/image` — the same bearer token. The claim's `imageUrl` is this path, which the worker resolves against `INTAKE_API_URL`.
 - `POST /api/worker/jobs/:id/result` — the same bearer token. JSON `{ outcome: "sent" | "id_not_found" | "failed", message?, recordsRequestId? }` moves a `processing` job to `sent_to_records`, `id_not_found`, or `failed`.
 - `POST /api/worker/entry-requests` — the same bearer token. JSON mapped fields. Creates a `pending` LLM entry request, or returns the existing one for that submission.
-- `POST /api/worker/entry-requests/claim` — the same bearer token. Atomically moves one verify-requested `pending` request to `verifying`. `204` when none are waiting. A row left in `verifying` is not reclaimed.
+- `POST /api/worker/entry-requests/claim` — the same bearer token. Atomically moves one approve-requested `pending` request to `verifying` and returns the job plus the one-time records-admin username and password. Those fields are deleted from memory on pickup. `204` when none are waiting, or when memory was empty after an API restart (the request then shows `credentials expired, approve again`). A row left in `verifying` is not reclaimed.
 - `GET /api/worker/entry-requests/:id/image` — the same bearer token. Image from the source submission.
 - `POST /api/worker/entry-requests/:id/result` — the same bearer token. Multipart `outcome` (`done` or `failed`), optional `entryId`, `recordsArtistId`, and `message`, and a screenshot file.
 - `GET /api/health` — `{ "ok": true }`.
 
 The admin cookie does not authenticate worker routes, and the worker token does not authenticate admin routes. Statuses shown on submissions are `pending`, `verified`, `approved`, `rejected`, `queued`, `processing`, `sent_to_records`, `id_not_found`, and `failed`. `id_not_found` and `failed` keep the worker's message and can be queued again.
 
-The record ID is trimmed and limited to letters, numbers, and `.` `_` `-`. Intake does not look it up. The worker maps it into a pending request. Verify later finds that artist in the records-admin UI. If the ID is missing, the request fails; it does not create a new artist.
+The record ID is trimmed and limited to letters, numbers, and `.` `_` `-`. Intake does not look it up. An unknown ID still becomes a normal pending LLM entry request. After Approve, the worker logs in to records-admin and looks the ID up. If it is missing, the request fails with `Record ID <id> not found in records-admin` before typing; it does not create a new artist. That error is shown on the admin desk only.
 
 Images must be JPEG, PNG, or WebP, at most 5 MB. The server checks the file bytes, not only the browser-supplied type.
 
@@ -135,7 +135,7 @@ If this is a new checkout:
 copy apps\llm-worker\.env.example apps\llm-worker\.env
 ```
 
-If you already have `apps\llm-worker\.env` from v0.3.0, do not copy `.env.example` over it. That would drop `INTAKE_WORKER_TOKEN`. Add the new keys below, and delete `RECORDS_WORKER_TOKEN` and `RECORDS_API_URL`.
+If you already have `apps\llm-worker\.env` from an older version, do not copy `.env.example` over it. That would drop `INTAKE_WORKER_TOKEN`. Add any missing keys below, and delete `RECORDS_ADMIN_USER`, `RECORDS_ADMIN_PASSWORD`, `INTAKE_BASIC_AUTH_*`, `RECORDS_ADMIN_BASIC_AUTH_*`, `RECORDS_WORKER_TOKEN`, and `RECORDS_API_URL` if they are still there. Leftover copies are ignored.
 
 ```cmd
 notepad apps\llm-worker\.env
@@ -147,14 +147,12 @@ Set these keys in `apps\llm-worker\.env`:
 INTAKE_API_URL=http://127.0.0.1:3001
 INTAKE_WORKER_TOKEN=
 RECORDS_ADMIN_URL=http://localhost:5174
-RECORDS_ADMIN_USER=admin
-RECORDS_ADMIN_PASSWORD=change-me
 OLLAMA_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen2.5:3b
 POLL_SECONDS=5
 ```
 
-Paste the same token into `INTAKE_WORKER_TOKEN`. Leave `RECORDS_ADMIN_USER` and `RECORDS_ADMIN_PASSWORD` as the records-admin local login, or change them to match that app. Optional: add `HEADED=true` to show the browser while Playwright types.
+Paste the same token into `INTAKE_WORKER_TOKEN`. The worker no longer stores a records-admin login. At Approve on each LLM entry request, type the username and password for the records-admin app running at `RECORDS_ADMIN_URL`. Optional: add `HEADED=true` to show the browser while Playwright types.
 
 Install the browser used by the worker:
 
@@ -183,10 +181,10 @@ pnpm worker
 
 In the admin detail page, mark a submission verified, then choose **Submit to record manager**. The worker claims it, asks Ollama for strict JSON at temperature 0, and checks that output against the original submission. The record ID must match exactly. Names and the address cannot gain words. On a mismatch the worker saves the original values and records a note. It then stores a **pending** LLM entry request in this database. It does not call records-admin APIs, databases, or worker endpoints.
 
-Open **LLM entry requests**. Verify and Reject are available while the request is pending. Failed requests show **Retry**.
+Open **LLM entry requests**. Approve and Reject are available while the request is pending. Approve asks for the records-admin username and password (password field, not saved by the browser). Those values go to the intake API over the same HTTPS path as the rest of the admin desk. The API keeps them only in memory for that one job, hands them to the worker on pickup, and then deletes them. They are never written to the database, logs, screenshots, or responses back to the browser.
 
 - **Reject** marks it rejected. The worker never opens records-admin for it.
-- **Verify** asks the worker to drive the records-admin pages like a person: log in, find the artist by Record ID, add the entry, then read the new entry ID and the artist ID actually used. If that Record ID is not on the Artists table, the request fails with `Artist <id> not found in records-admin` and no artist is created. An artist is created only when no Record ID was requested. The worker moves the row to `verifying` before it types. A row stuck in `verifying` is not retried. **Retry** on a failed request queues it again without creating a second row. Done stores the entry ID, the real artist ID, and a screenshot. Failed stores a reason and a screenshot. Both show on the review page.
+- **Approve** asks the worker to drive the records-admin pages like a person: log in with the typed credentials, find the artist by Record ID, add the entry, then read the new entry ID and the artist ID actually used. The worker does not open records-admin until Approve. If login fails, the request shows Failed with `records-admin login failed (check username/password)` and **Retry** (same form, re-enter username and password). If that Record ID is not on the Artists table, the request shows Failed with `Record ID <id> not found in records-admin`, typing never starts, **Retry** is hidden, and **Reject** is available. An artist is created only when no Record ID was requested. If the intake API restarts before the worker picks up the job, memory is empty and the request shows `credentials expired, approve again`. The worker moves the row to `verifying` before it types. A row stuck in `verifying` is not retried. **Retry** on a retryable failed request queues it again without creating a second row. Done stores the entry ID, the real artist ID, and a screenshot. Failed stores a reason and a screenshot. Both show on the review page. That failure text is admin-only; the public intake form does not show it.
 
 Playwright network requests are limited to the same allowlist as the worker HTTP client: intake, Ollama, and the records-admin web origin.
 
@@ -273,7 +271,7 @@ Generate values:
 openssl rand -base64 24
 ```
 
-Run that several times. Put one result in `ADMIN_PASSWORD` (12+ characters, not `change-me`), one in `SESSION_SECRET`, one in `WORKER_TOKEN`, one in `RECORDS_ADMIN_PASSWORD` (12+ characters, not `change-me`), and one in `RECORDS_ADMIN_SESSION_SECRET`. Set `RECORDS_ADMIN_USER` to something other than `admin`.
+Run that several times. Put one result in `ADMIN_PASSWORD` (12+ characters, not `change-me`), one in `SESSION_SECRET`, one in `WORKER_TOKEN`, one in `RECORDS_ADMIN_PASSWORD` (12+ characters, not `change-me`), and one in `RECORDS_ADMIN_SESSION_SECRET`. Set `RECORDS_ADMIN_USER` to something other than `admin`. Those records-admin values configure the records-admin container login. The intake worker does not read them; type the same username and password at Approve.
 
 Leave `DOMAIN=artist-lab.southindia.cloudapp.azure.com` unless DevOps has remapped DNS.
 
@@ -304,21 +302,9 @@ Intake is https://artist-lab.southindia.cloudapp.azure.com (the form is public f
 
 9. Ports DevOps must open: **80**, **443**, and **8443** from the internet. **22** only from your IP (or a bastion). Do not open 3001, 3002, or 11434.
 
-10. Update the VM.
+10. Update the VM (v0.6.0).
 
-This Caddy change does not need an image rebuild. If `deploy/.env` still has `BASIC_AUTH_USER` or `BASIC_AUTH_HASH`, you can delete those lines. Leaving them is harmless; Caddy no longer reads them. `git checkout main` is safe to run again if you are already on `main`.
-
-```bash
-cd ~/records-admin
-```
-
-```bash
-git checkout main
-```
-
-```bash
-git pull
-```
+`git checkout main` is safe to run again if you are already on `main`. This release rebuilds intake and the worker. The worker no longer reads `RECORDS_ADMIN_USER` / `RECORDS_ADMIN_PASSWORD`. You may delete those lines from `deploy/.env`; leftover copies are harmless for the worker. Keep them if you still want compose to pass the records-admin container its own app login.
 
 ```bash
 cd ~/intake-form
@@ -337,19 +323,7 @@ cd deploy
 ```
 
 ```bash
-docker compose up -d --force-recreate caddy
-```
-
-For later app or worker image updates, pull both repos and rebuild:
-
-```bash
-cd ~/records-admin && git checkout main && git pull
-cd ~/intake-form && git checkout main && git pull
-cd ~/intake-form/deploy
-docker compose build intake
-docker compose build records-admin
-docker compose build worker
-docker compose up -d
+docker compose up -d --build intake worker
 ```
 
 If DevOps remaps the DNS name, change `DOMAIN` in `deploy/.env` and run `docker compose up -d` again. Caddy will request a new certificate.
@@ -365,6 +339,7 @@ Volumes keep the SQLite databases, uploads, Ollama models, and Caddy certificate
 
 ## Version history
 
+- 0.6.0 — Approve an LLM entry request with a one-time records-admin username and password. Unknown Record IDs become normal entry requests; the worker reports not-found after Approve.
 - 0.5.1 — Remove Caddy tester `basic_auth` from the public intake form and records-admin HTTPS sites for the test period. `/admin` and records-admin app logins are unchanged.
 - 0.5.0 — Bind localhost by default, require a strong production admin password, Secure cookies and CORS for HTTPS, serve web+API with `pnpm start`, and deploy on Azure with Docker Compose + Caddy.
 - 0.4.0 — LLM maps queued submissions into pending entry requests. An admin verifies them in the records-admin web UI through Playwright, or rejects them.

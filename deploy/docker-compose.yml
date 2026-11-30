@@ -69,8 +69,6 @@ services:
       INTAKE_API_URL: http://intake:3001
       INTAKE_WORKER_TOKEN: ${WORKER_TOKEN}
       RECORDS_ADMIN_URL: http://records-admin:3002
-      RECORDS_ADMIN_USER: ${RECORDS_ADMIN_USER}
-      RECORDS_ADMIN_PASSWORD: ${RECORDS_ADMIN_PASSWORD}
       OLLAMA_URL: http://ollama:11434
       OLLAMA_MODEL: qwen2.5:3b
       POLL_SECONDS: "5"

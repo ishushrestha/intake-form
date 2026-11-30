@@ -1,8 +1,18 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { createClient } from "@libsql/client";
+import {
+  credentialsExpiredMessage,
+  recordIdNotFoundMessage,
+  recordsAdminLoginFailedMessage,
+} from "@intake/contracts";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { PROCESSING_STALE_MS } from "./config.js";
+import {
+  clearRecordsAdminCredentials,
+  hasRecordsAdminCredentials,
+} from "./recordsAdminCredentials.js";
 import { makeHandler } from "./server.js";
 
 const PNG = Buffer.from(
@@ -12,6 +22,8 @@ const PNG = Buffer.from(
 
 const PASSWORD = "correct-horse";
 const WORKER_TOKEN = "worker-test-token";
+const APPROVE_USER = "records-user";
+const APPROVE_PASS = "one-time-secret";
 
 function createApp(directory: string) {
   return makeHandler({
@@ -39,6 +51,18 @@ function cookieOf(response: Response): string {
 
 function workerHeaders(token = WORKER_TOKEN): Record<string, string> {
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
+}
+
+function approveInit(
+  cookie: string,
+  username = APPROVE_USER,
+  password = APPROVE_PASS,
+): RequestInit {
+  return {
+    method: "POST",
+    headers: { cookie, "content-type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  };
 }
 
 async function adminCookie(): Promise<string> {
@@ -123,6 +147,10 @@ async function completeVerify(
   );
 }
 
+afterEach(() => {
+  clearRecordsAdminCredentials();
+});
+
 afterAll(async () => {
   await app.dispose();
   rmSync(directory, { recursive: true, force: true });
@@ -173,15 +201,13 @@ describe("LLM entry request status transitions", () => {
       new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
         method: "POST",
         headers: workerHeaders(),
+        body: JSON.stringify({ username: APPROVE_USER, password: APPROVE_PASS }),
       }),
     );
     expect(asWorker.status).toBe(401);
 
     const verified = await app.handler(
-      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-        method: "POST",
-        headers: { cookie },
-      }),
+      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
     );
     expect(verified.status).toBe(200);
     const verifiedBody = (await verified.json()) as { status: string; verifyRequestedAt: string | null };
@@ -195,10 +221,18 @@ describe("LLM entry request status transitions", () => {
       }),
     );
     expect(claim.status).toBe(200);
-    const job = (await claim.json()) as { id: string; artistId: string; imageUrl: string };
+    const job = (await claim.json()) as {
+      id: string;
+      artistId: string;
+      imageUrl: string;
+      username: string;
+      password: string;
+    };
     expect(job.id).toBe(created.id);
     expect(job.artistId).toBe("A0002");
     expect(job.imageUrl).toBe(`/api/worker/entry-requests/${created.id}/image`);
+    expect(job.username).toBe(APPROVE_USER);
+    expect(job.password).toBe(APPROVE_PASS);
 
     const listed = await app.handler(new Request("http://localhost/api/admin/entry-requests", { headers: { cookie } }));
     expect(listed.status).toBe(200);
@@ -250,10 +284,7 @@ describe("LLM entry request status transitions", () => {
     expect(
       (
         await app.handler(
-          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-            method: "POST",
-            headers: { cookie },
-          }),
+          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
         )
       ).status,
     ).toBe(200);
@@ -309,10 +340,7 @@ describe("LLM entry request status transitions", () => {
     expect(again.status).toBe(409);
 
     const verify = await app.handler(
-      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-        method: "POST",
-        headers: { cookie },
-      }),
+      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
     );
     expect(verify.status).toBe(409);
   });
@@ -324,10 +352,7 @@ describe("LLM entry request status transitions", () => {
     expect(
       (
         await app.handler(
-          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-            method: "POST",
-            headers: { cookie },
-          }),
+          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
         )
       ).status,
     ).toBe(200);
@@ -361,10 +386,7 @@ describe("LLM entry request status transitions", () => {
     expect(
       (
         await app.handler(
-          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-            method: "POST",
-            headers: { cookie },
-          }),
+          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
         )
       ).status,
     ).toBe(200);
@@ -401,10 +423,7 @@ describe("LLM entry request status transitions", () => {
     expect(
       (
         await app.handler(
-          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-            method: "POST",
-            headers: { cookie },
-          }),
+          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
         )
       ).status,
     ).toBe(200);
@@ -416,14 +435,14 @@ describe("LLM entry request status transitions", () => {
     );
     const firstJob = (await firstClaim.json()) as { id: string };
     expect(
-      (await completeVerify(firstJob.id, "failed", { message: "records-admin login failed" })).status,
+      (await completeVerify(firstJob.id, "failed", { message: recordsAdminLoginFailedMessage })).status,
     ).toBe(200);
 
     const retry = await app.handler(
-      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-        method: "POST",
-        headers: { cookie },
-      }),
+      new Request(
+        `http://localhost/api/admin/entry-requests/${created.id}/verify`,
+        approveInit(cookie, APPROVE_USER, "retry-secret"),
+      ),
     );
     expect(retry.status).toBe(200);
     const retryBody = (await retry.json()) as {
@@ -438,10 +457,7 @@ describe("LLM entry request status transitions", () => {
     expect(retryBody.failureReason).toBeNull();
 
     const again = await app.handler(
-      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, {
-        method: "POST",
-        headers: { cookie },
-      }),
+      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
     );
     expect(again.status).toBe(409);
 
@@ -452,7 +468,9 @@ describe("LLM entry request status transitions", () => {
       }),
     );
     expect(secondClaim.status).toBe(200);
-    expect(((await secondClaim.json()) as { id: string }).id).toBe(created.id);
+    const secondJob = (await secondClaim.json()) as { id: string; password: string };
+    expect(secondJob.id).toBe(created.id);
+    expect(secondJob.password).toBe("retry-secret");
 
     const thirdClaim = await app.handler(
       new Request("http://localhost/api/worker/entry-requests/claim", {
@@ -472,5 +490,145 @@ describe("LLM entry request status transitions", () => {
     const listed = await app.handler(new Request("http://localhost/api/admin/entry-requests", { headers: { cookie } }));
     const listBody = (await listed.json()) as { requests: Array<{ id: string; submissionId: string }> };
     expect(listBody.requests.filter((row) => row.submissionId === submissionId)).toHaveLength(1);
+  });
+
+  it("holds Approve credentials only in memory, never echoes them to the browser, and wipes them on pickup", async () => {
+    const cookie = await adminCookie();
+    const submissionId = await submit("rec_entry_creds");
+    const created = await createRequest(submissionId, "A0008");
+    const secret = "never-write-this-password";
+
+    const approved = await app.handler(
+      new Request(
+        `http://localhost/api/admin/entry-requests/${created.id}/verify`,
+        approveInit(cookie, "desk-admin", secret),
+      ),
+    );
+    expect(approved.status).toBe(200);
+    const approvedBody = (await approved.json()) as Record<string, unknown>;
+    expect(JSON.stringify(approvedBody)).not.toContain(secret);
+    expect(approvedBody.username).toBeUndefined();
+    expect(approvedBody.password).toBeUndefined();
+    expect(hasRecordsAdminCredentials(created.id)).toBe(true);
+
+    const listed = await app.handler(new Request("http://localhost/api/admin/entry-requests", { headers: { cookie } }));
+    const listedText = await listed.text();
+    expect(listedText).not.toContain(secret);
+    expect(listedText).not.toContain("desk-admin");
+
+    const db = createClient({ url: `file:${join(directory, "intake.db")}` });
+    try {
+      const rows = await db.execute("SELECT * FROM entry_requests WHERE id = ?", [created.id]);
+      expect(JSON.stringify(rows.rows)).not.toContain(secret);
+    } finally {
+      db.close();
+    }
+    expect(readFileSync(join(directory, "intake.db")).toString("latin1")).not.toContain(secret);
+
+    const claim = await app.handler(
+      new Request("http://localhost/api/worker/entry-requests/claim", {
+        method: "POST",
+        headers: workerHeaders(),
+      }),
+    );
+    expect(claim.status).toBe(200);
+    const job = (await claim.json()) as { username: string; password: string };
+    expect(job.username).toBe("desk-admin");
+    expect(job.password).toBe(secret);
+    expect(hasRecordsAdminCredentials(created.id)).toBe(false);
+
+    const second = await app.handler(
+      new Request("http://localhost/api/worker/entry-requests/claim", {
+        method: "POST",
+        headers: workerHeaders(),
+      }),
+    );
+    expect(second.status).toBe(204);
+  });
+
+  it("fails with credentials expired when memory is empty after a restart, then lets the admin approve again", async () => {
+    const cookie = await adminCookie();
+    const submissionId = await submit("rec_entry_expired");
+    const created = await createRequest(submissionId, "A0009");
+    expect(
+      (
+        await app.handler(
+          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
+        )
+      ).status,
+    ).toBe(200);
+    clearRecordsAdminCredentials();
+
+    const claim = await app.handler(
+      new Request("http://localhost/api/worker/entry-requests/claim", {
+        method: "POST",
+        headers: workerHeaders(),
+      }),
+    );
+    expect(claim.status).toBe(204);
+
+    const listed = await app.handler(new Request("http://localhost/api/admin/entry-requests", { headers: { cookie } }));
+    const row = ((await listed.json()) as { requests: Array<{ id: string; status: string; failureReason: string | null }> })
+      .requests.find((item) => item.id === created.id);
+    expect(row?.status).toBe("failed");
+    expect(row?.failureReason).toBe(credentialsExpiredMessage);
+
+    const again = await app.handler(
+      new Request(
+        `http://localhost/api/admin/entry-requests/${created.id}/verify`,
+        approveInit(cookie, APPROVE_USER, "after-restart"),
+      ),
+    );
+    expect(again.status).toBe(200);
+    const claimed = await app.handler(
+      new Request("http://localhost/api/worker/entry-requests/claim", {
+        method: "POST",
+        headers: workerHeaders(),
+      }),
+    );
+    expect(claimed.status).toBe(200);
+    expect(((await claimed.json()) as { password: string }).password).toBe("after-restart");
+  });
+
+  it("does not allow Retry after Record ID not found, and Reject is available", async () => {
+    const cookie = await adminCookie();
+    const submissionId = await submit("rec_entry_missing_id");
+    const created = await createRequest(submissionId, "A0010");
+    expect(
+      (
+        await app.handler(
+          new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
+        )
+      ).status,
+    ).toBe(200);
+    const claim = await app.handler(
+      new Request("http://localhost/api/worker/entry-requests/claim", {
+        method: "POST",
+        headers: workerHeaders(),
+      }),
+    );
+    const job = (await claim.json()) as { id: string };
+    const missing = recordIdNotFoundMessage("A0010");
+    expect((await completeVerify(job.id, "failed", { message: missing })).status).toBe(200);
+
+    const retry = await app.handler(
+      new Request(`http://localhost/api/admin/entry-requests/${created.id}/verify`, approveInit(cookie)),
+    );
+    expect(retry.status).toBe(409);
+
+    const listed = await app.handler(new Request("http://localhost/api/admin/entry-requests", { headers: { cookie } }));
+    const row = ((await listed.json()) as { requests: Array<{ id: string; status: string; failureReason: string | null }> })
+      .requests.find((item) => item.id === created.id);
+    expect(row?.status).toBe("failed");
+    expect(row?.failureReason).toBe(missing);
+
+    const rejected = await app.handler(
+      new Request(`http://localhost/api/admin/entry-requests/${created.id}/reject`, {
+        method: "POST",
+        headers: { cookie },
+      }),
+    );
+    expect(rejected.status).toBe(200);
+    expect(((await rejected.json()) as { status: string }).status).toBe("rejected");
   });
 });

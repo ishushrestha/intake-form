@@ -1,8 +1,10 @@
 import { NodeServices } from "@effect/platform-node";
 import {
   IMAGE_MAX_BYTES,
+  approveEntryRequestSchema,
   createEntryRequestSchema,
   createSubmissionFieldsSchema,
+  credentialsExpiredMessage,
   fieldErrorsFromZod,
   imageMimeTypeSchema,
   submissionStatusSchema,
@@ -31,6 +33,10 @@ import { StorageError, TransitionError } from "./errors.js";
 import { AppConfigService } from "./services.js";
 import { EntryRequests, EntryRequestsLive, type StoredScreenshot } from "./entryRequests.js";
 import { Submissions, SubmissionsLive, type StoredImage } from "./submissions.js";
+import {
+  storeRecordsAdminCredentials,
+  takeRecordsAdminCredentials,
+} from "./recordsAdminCredentials.js";
 import { tokenMatches, workerBearerToken } from "./workerAuth.js";
 
 const UUID_PATTERN =
@@ -717,6 +723,20 @@ const verifyEntryRequestRoute = HttpRouter.add(
       if (id === undefined) {
         return notFound("No entry request exists with that id.");
       }
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const raw = yield* request.text.pipe(
+        Effect.provideService(HttpIncomingMessage.MaxBodySize)(ByteSize.bytes(4 * 1024)),
+      );
+      let payload: unknown;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        return validation({ username: "Enter the records-admin username and password." });
+      }
+      const parsed = approveEntryRequestSchema.safeParse(payload);
+      if (!parsed.success) {
+        return validation(fieldErrorsFromZod(parsed.error), "Enter the records-admin username and password.");
+      }
       const entryRequests = yield* EntryRequests;
       const result = yield* entryRequests.requestVerify(id);
       if (result === "conflict") {
@@ -725,6 +745,10 @@ const verifyEntryRequestRoute = HttpRouter.add(
       if (result === undefined) {
         return notFound("No entry request exists with that id.");
       }
+      storeRecordsAdminCredentials(id, {
+        username: parsed.data.username,
+        password: parsed.data.password,
+      });
       return json(200, result);
     }),
   ),
@@ -791,9 +815,23 @@ const claimVerifyRoute = HttpRouter.add(
       if (claimed === undefined) {
         return HttpServerResponse.empty();
       }
+      const login = takeRecordsAdminCredentials(claimed.id);
+      if (login === undefined) {
+        yield* entryRequests.completeVerify(
+          claimed.id,
+          "failed",
+          undefined,
+          undefined,
+          credentialsExpiredMessage,
+          undefined,
+        );
+        return HttpServerResponse.empty();
+      }
       const job = verifyJobSchema.parse({
         ...claimed,
         imageUrl: workerRequestImageUrl(claimed.id),
+        username: login.username,
+        password: login.password,
       });
       return json(200, job);
     }),

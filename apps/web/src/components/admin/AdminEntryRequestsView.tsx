@@ -4,10 +4,12 @@ import {
   type EntryRequest,
   type EntryRequestStatus,
 } from "@intake/contracts";
-import type { MouseEvent } from "react";
+import type { FormEvent, MouseEvent } from "react";
 import { formatTimestamp } from "@/admin/status";
 import { AdminShell } from "@/components/admin/AdminShell";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 
 const requestLabels: Record<EntryRequestStatus, string> = {
@@ -40,7 +42,11 @@ export interface AdminEntryRequestsViewProps {
   readonly onGoToSubmissions: () => void;
   readonly onGoToEntryRequests: () => void;
   readonly onOpenSubmission: (id: string) => void;
-  readonly onVerify: (id: string) => void;
+  readonly usernameFor: (id: string) => string;
+  readonly passwordFor: (id: string) => string;
+  readonly onUsernameChange: (id: string, value: string) => void;
+  readonly onPasswordChange: (id: string, value: string) => void;
+  readonly onApprove: (id: string) => void;
   readonly onReject: (id: string) => void;
   readonly onLogout: () => void;
 }
@@ -57,8 +63,8 @@ export function AdminEntryRequestsView(props: AdminEntryRequestsViewProps) {
         <div className="space-y-2">
           <h1 className="text-4xl tracking-tight">LLM entry requests</h1>
           <p className="text-muted-foreground">
-            The local worker maps a submission, then waits here. Verify drives the records-admin pages. Reject
-            stops there.
+            The local worker maps a submission, then waits here. Approve asks for the records-admin login and
+            drives those pages. Reject stops there.
           </p>
         </div>
         {props.error === undefined ? null : (
@@ -74,8 +80,16 @@ export function AdminEntryRequestsView(props: AdminEntryRequestsViewProps) {
           <ul className="space-y-4">
             {props.requests.map((request) => {
               const busy = props.isSaving && props.savingId === request.id;
-              const canVerify = canReviewEntryRequest(request.status, request.verifyRequestedAt);
-              const canReject = canRejectEntryRequest(request.status, request.verifyRequestedAt);
+              const canApprove = canReviewEntryRequest(
+                request.status,
+                request.verifyRequestedAt,
+                request.failureReason,
+              );
+              const canReject = canRejectEntryRequest(
+                request.status,
+                request.verifyRequestedAt,
+                request.failureReason,
+              );
               return (
                 <li key={request.id}>
                   <article className="space-y-4 rounded-xl border border-border bg-card p-5">
@@ -154,23 +168,72 @@ export function AdminEntryRequestsView(props: AdminEntryRequestsViewProps) {
                     >
                       Source submission
                     </a>
-                    {canVerify || canReject ? (
+                    {canApprove ? (
+                      <form
+                        autoComplete="off"
+                        className="space-y-3"
+                        onSubmit={(event: FormEvent<HTMLFormElement>) => {
+                          event.preventDefault();
+                          props.onApprove(request.id);
+                        }}
+                      >
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="space-y-2">
+                            <Label htmlFor={`records-admin-username-${request.id}`}>Username</Label>
+                            <Input
+                              autoComplete="off"
+                              disabled={busy}
+                              id={`records-admin-username-${request.id}`}
+                              name={`records-admin-username-${request.id}`}
+                              onChange={(event) => {
+                                props.onUsernameChange(request.id, event.target.value);
+                              }}
+                              required
+                              value={props.usernameFor(request.id)}
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <Label htmlFor={`records-admin-password-${request.id}`}>Password</Label>
+                            <Input
+                              autoComplete="new-password"
+                              disabled={busy}
+                              id={`records-admin-password-${request.id}`}
+                              name={`records-admin-password-${request.id}`}
+                              onChange={(event) => {
+                                props.onPasswordChange(request.id, event.target.value);
+                              }}
+                              required
+                              type="password"
+                              value={props.passwordFor(request.id)}
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-3">
+                          <Button disabled={busy} type="submit">
+                            {request.status === "failed" ? "Retry" : "Approve"}
+                          </Button>
+                          {canReject ? (
+                            <Button
+                              disabled={busy}
+                              onClick={() => props.onReject(request.id)}
+                              type="button"
+                              variant="outline"
+                            >
+                              Reject
+                            </Button>
+                          ) : null}
+                        </div>
+                      </form>
+                    ) : canReject ? (
                       <div className="flex flex-wrap gap-3">
-                        {canVerify ? (
-                          <Button disabled={busy} onClick={() => props.onVerify(request.id)} type="button">
-                            {request.status === "failed" ? "Retry" : "Verify"}
-                          </Button>
-                        ) : null}
-                        {canReject ? (
-                          <Button
-                            disabled={busy}
-                            onClick={() => props.onReject(request.id)}
-                            type="button"
-                            variant="outline"
-                          >
-                            Reject
-                          </Button>
-                        ) : null}
+                        <Button
+                          disabled={busy}
+                          onClick={() => props.onReject(request.id)}
+                          type="button"
+                          variant="outline"
+                        >
+                          Reject
+                        </Button>
                       </div>
                     ) : null}
                     {request.screenshotAvailable && (request.status === "done" || request.status === "failed") ? (

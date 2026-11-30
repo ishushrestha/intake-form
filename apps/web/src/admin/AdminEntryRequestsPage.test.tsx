@@ -1,4 +1,10 @@
-import type { EntryRequest, Submission } from "@intake/contracts";
+import {
+  credentialsExpiredMessage,
+  recordIdNotFoundMessage,
+  recordsAdminLoginFailedMessage,
+  type EntryRequest,
+  type Submission,
+} from "@intake/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -66,17 +72,19 @@ afterEach(() => {
 });
 
 describe("LLM entry requests page", () => {
-  it("is a separate admin page with Verify and Reject only while pending", async () => {
+  it("is a separate admin page with Approve credentials and Reject only while pending", async () => {
     const user = userEvent.setup();
     let current: EntryRequest = pendingRequest;
+    let verifyBody: unknown;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("/api/admin/session")) {
           return json({ authenticated: true });
         }
         if (url.includes("/api/admin/entry-requests") && url.endsWith("/verify")) {
+          verifyBody = typeof init?.body === "string" ? JSON.parse(init.body) : init?.body;
           current = { ...current, verifyRequestedAt: "2026-11-25T06:12:00.000Z" };
           return json(current);
         }
@@ -97,20 +105,30 @@ describe("LLM entry requests page", () => {
     expect(window.location.pathname).toBe("/admin/entry-requests");
     expect(screen.getByText("A0001")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Source submission" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Verify" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reject" })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Verify" }));
-    expect(await screen.findByText("Waiting for the local worker.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Verify" })).not.toBeInTheDocument();
+
+    const username = screen.getByLabelText("Username");
+    const password = screen.getByLabelText("Password");
+    expect(username).toHaveAttribute("autocomplete", "off");
+    expect(password).toHaveAttribute("type", "password");
+    expect(password).toHaveAttribute("autocomplete", "new-password");
+
+    await user.type(username, "records-admin");
+    await user.type(password, "per-request-secret");
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Waiting for the local worker.")).toBeInTheDocument();
+    expect(verifyBody).toEqual({ username: "records-admin", password: "per-request-secret" });
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
   });
 
-  it("shows Retry on a failed request and the real artist ID next to the entry ID when done", async () => {
+  it("shows Retry and the same credentials form after a records-admin login failure", async () => {
     const failed: EntryRequest = {
       ...pendingRequest,
       status: "failed",
-      failureReason: "records-admin login failed",
+      failureReason: recordsAdminLoginFailedMessage,
       screenshotAvailable: true,
     };
     vi.stubGlobal(
@@ -141,8 +159,73 @@ describe("LLM entry requests page", () => {
     );
 
     renderApp("/admin/entry-requests");
-    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(await screen.findByText(recordsAdminLoginFailedMessage)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveAttribute("type", "password");
     expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
     expect(screen.getByText("Artist A0001 · Entry entry-1")).toBeInTheDocument();
+  });
+
+  it("shows Reject and no Retry when the Record ID was not found", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/api/admin/session")) {
+          return json({ authenticated: true });
+        }
+        if (url.includes("/api/admin/entry-requests")) {
+          return json({
+            requests: [
+              {
+                ...pendingRequest,
+                status: "failed",
+                failureReason: recordIdNotFoundMessage("A0001"),
+                screenshotAvailable: true,
+              },
+            ],
+          });
+        }
+        return json({ error: "not_found", message: "missing" }, 404);
+      }),
+    );
+
+    renderApp("/admin/entry-requests");
+    expect(await screen.findByText(recordIdNotFoundMessage("A0001"))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
+  });
+
+  it("lets the admin approve again after credentials expired", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/api/admin/session")) {
+          return json({ authenticated: true });
+        }
+        if (url.includes("/api/admin/entry-requests")) {
+          return json({
+            requests: [
+              {
+                ...pendingRequest,
+                status: "failed",
+                failureReason: credentialsExpiredMessage,
+              },
+            ],
+          });
+        }
+        return json({ error: "not_found", message: "missing" }, 404);
+      }),
+    );
+
+    renderApp("/admin/entry-requests");
+    expect(await screen.findByText(credentialsExpiredMessage)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveAttribute("autocomplete", "new-password");
   });
 });
