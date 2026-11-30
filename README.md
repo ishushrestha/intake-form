@@ -304,7 +304,7 @@ Intake is https://artist-lab.southindia.cloudapp.azure.com (the form is public f
 
 10. Update the VM (v0.6.0).
 
-`git checkout main` is safe to run again if you are already on `main`. This release rebuilds intake and the worker. The worker no longer reads `RECORDS_ADMIN_USER` / `RECORDS_ADMIN_PASSWORD`. You may delete those lines from `deploy/.env`; leftover copies are harmless for the worker. Keep them if you still want compose to pass the records-admin container its own app login.
+`git checkout main` is safe to run again if you are already on `main`. This release rebuilds intake and the worker. Only the worker stopped reading `RECORDS_ADMIN_USER` / `RECORDS_ADMIN_PASSWORD`. Both lines MUST stay in `deploy/.env` because records-admin needs them for its own login.
 
 ```bash
 cd ~/intake-form
